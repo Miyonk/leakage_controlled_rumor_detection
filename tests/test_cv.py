@@ -262,3 +262,50 @@ def test_story_runs_are_kept_apart_from_grouped_runs(tmp_path, monkeypatch):
         (d / "result.json").write_text(json.dumps({"split": {"source": grouped.split_source(k)}}))
     with pytest.raises(RuntimeError):
         run_cv.cmd_compare("twitter16", str(tmp_path / "ckpt" / "story"), split="story")
+
+
+# ---------------------------------------------------------------------------
+# Event-separated split
+# ---------------------------------------------------------------------------
+def test_event_folds_map_the_released_split():
+    from src.cv import event_folds
+
+    assignment = {"a": ("test", "e1"), "b": ("dev", "e2"), "c": ("train", "e3"), "d": ("train", "e3"),
+                  "e": ("train", "e4"), "f": ("train", "e5")}
+    fold_of_row, groups = event_folds(list("abcdef"), assignment)
+    assert fold_of_row[:2] == [0, 1] and all(2 <= f <= 4 for f in fold_of_row[2:])
+    assert fold_of_row[2] == fold_of_row[3]  # one event, one fold
+    assert groups[2] == groups[3] != groups[4]
+    with pytest.raises(ValueError):
+        event_folds(["a", "zzz"], assignment)
+
+
+@pytest.mark.parametrize("dataset,test_rows", [("twitter15", 337), ("twitter16", 187)])
+def test_committed_event_fold_files_are_valid(dataset, test_rows):
+    df = load_dataset(dataset)
+    folds = Folds.load(dataset, df["tweet_id"].astype(str).tolist(), split="event")
+    folds.check_no_group_leak()
+    assert folds.test_folds == (0,) and len(folds.rows(0)) == test_rows
+    assert "_cv5_event.json" in folds.split_source(0)
+
+
+def test_event_compare_scores_only_the_test_fold(tmp_path, monkeypatch):
+    import src.run_cv as run_cv
+
+    monkeypatch.setattr(run_cv, "RESULTS_DIR", tmp_path / "results")
+    df = load_dataset("twitter16")
+    base = build_arm_view(Config(task_arm="arm_a", dataset_name="twitter16"), df=df)
+    folds = Folds.load("twitter16", df["tweet_id"].astype(str).tolist(), split="event")
+    view = folds.view(base, 0)
+    assert set(view.val_indices) == set(folds.rows(1))
+    preds = [{"row": i, "label": base.labels[i], "pred": base.labels[i]} for i in view.test_indices]
+    d = tmp_path / "twitter16_4way_lexical" / "fold0"
+    d.mkdir(parents=True)
+    (d / "result.json").write_text(json.dumps({
+        "split": {"source": folds.split_source(0)},
+        "test_full": {"accuracy": 1.0, "macro_f1": 1.0, "n": len(preds)},
+        "best_val_macro_f1": 0.5, "best_epoch": 1, "test_predictions": preds,
+    }))
+    out = run_cv.cmd_compare("twitter16", str(tmp_path), split="event")
+    assert out["n"] == 187 and out["arms"]["lexical"]["pooled"]["accuracy"] == 1.0
+    assert "event-separated split" in run_cv.format_comparison(out)

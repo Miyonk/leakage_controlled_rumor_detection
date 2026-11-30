@@ -36,6 +36,15 @@ every test fold contains only stories absent from training and validation:
   near-duplicate clusters.
 
 Written to ``data/splits/<dataset>_cv5_story.json``.
+
+Event-separated split (``split="event"``, Twitter15/16 only)
+-----------------------------------------------------------
+The released event-separated split of Wu and Hooi (ECML-PKDD 2022,
+github.com/jiayingwu19/PSA) mapped onto the same fold machinery: its test
+events form fold 0, its development events fold 1 (fold 0's validation fold),
+and its training events are packed by event into folds 2-4.  Only fold 0 is a
+test fold (``test_folds`` in the file).  Written to
+``data/splits/<dataset>_cv5_event.json``.
 """
 
 from __future__ import annotations
@@ -55,8 +64,10 @@ from src.data import ArmView
 N_FOLDS = 5
 FOLD_SEED = 42
 FORMAT_VERSION = 1
-SPLITS = ("grouped", "story")
+SPLITS = ("grouped", "story", "event")
 STORY_THRESHOLD = 0.3
+PSA_URL = "https://raw.githubusercontent.com/jiayingwu19/PSA/main/data"
+PSA_NAMES = {"twitter15": "Twitter15", "twitter16": "Twitter16"}
 
 
 def folds_path(dataset: str, splits_dir: Path | str = SPLITS_DIR, split: str = "grouped") -> Path:
@@ -139,6 +150,52 @@ def pack_groups(groups: Sequence[int], n_folds: int = N_FOLDS) -> List[int]:
     return [fold_of_group[g] for g in groups]
 
 
+def read_event_split(dataset: str, psa_dir: Path | str) -> Dict[str, Tuple[str, str]]:
+    """``tweet_id -> (split, event)`` from Wu and Hooi's released files,
+    downloaded into ``psa_dir`` if missing."""
+    import urllib.request
+
+    if dataset not in PSA_NAMES:
+        raise ValueError(f"the event-separated split exists only for {sorted(PSA_NAMES)}")
+    name, psa_dir = PSA_NAMES[dataset], Path(psa_dir)
+    psa_dir.mkdir(parents=True, exist_ok=True)
+    files = [f"{name}_eventsep.{s}" for s in ("train", "dev", "test")] + [f"{name}_label_All.txt"]
+    for f in files:
+        if not (psa_dir / f).exists():
+            urllib.request.urlretrieve(f"{PSA_URL}/{name}/{f}", psa_dir / f)
+    event = {}
+    for line in (psa_dir / f"{name}_label_All.txt").read_text(encoding="utf-8").splitlines():
+        if line.strip():
+            parts = line.split("	")
+            event[parts[2]] = parts[1]
+    out: Dict[str, Tuple[str, str]] = {}
+    for split in ("train", "dev", "test"):
+        for line in (psa_dir / f"{name}_eventsep.{split}").read_text(encoding="utf-8").splitlines():
+            if line.strip():
+                tid = line.split("	")[1]
+                if tid in out:
+                    raise ValueError(f"tweet {tid} is in two event splits")
+                out[tid] = (split, event[tid])
+    return out
+
+
+def event_folds(tweet_ids: Sequence[str], assignment: Dict[str, Tuple[str, str]]) -> Tuple[List[int], List[int]]:
+    """``(fold_of_row, group_of_row)``: test events -> fold 0, development
+    events -> fold 1, training events packed by size into folds 2-4."""
+    missing = [t for t in tweet_ids if t not in assignment]
+    if missing:
+        raise ValueError(f"{len(missing)} tweets are not in the event split, e.g. {missing[:3]}")
+    events = sorted({e for _, e in assignment.values()})
+    groups = [events.index(assignment[t][1]) for t in tweet_ids]
+    splits = [assignment[t][0] for t in tweet_ids]
+    train_rows = [i for i, s in enumerate(splits) if s == "train"]
+    packed = pack_groups([groups[i] for i in train_rows], n_folds=3)
+    fold_of_row = [0 if s == "test" else 1 for s in splits]
+    for i, k in zip(train_rows, packed):
+        fold_of_row[i] = 2 + k
+    return fold_of_row, groups
+
+
 def build_folds_file(
     dataset: str,
     df,
@@ -146,6 +203,7 @@ def build_folds_file(
     path: Optional[Path] = None,
     split: str = "grouped",
     story_threshold: float = STORY_THRESHOLD,
+    psa_dir: Optional[Path | str] = None,
 ) -> Dict:
     from src.dedup import DEFAULT_THRESHOLD, find_clusters
 
@@ -156,7 +214,15 @@ def build_folds_file(
     grouping = f"near-duplicate clusters, char 3-5gram TF-IDF cosine >= {threshold}"
     extra: Dict = {}
     stratify, packed = "label (4-class)", False
-    if split == "story":
+    fold_of_row: Optional[List[int]] = None
+    if split == "event":
+        assignment = read_event_split(dataset, psa_dir or Path(SPLITS_DIR) / "psa")
+        fold_of_row, groups = event_folds(df["tweet_id"].astype(str).tolist(), assignment)
+        grouping = ("event (Wu and Hooi's released event-separated split): test events = fold 0, "
+                    "development events = fold 1, training events packed into folds 2-4")
+        stratify = "none (released split)"
+        extra = {"source": f"{PSA_URL}/{PSA_NAMES[dataset]}", "test_folds": [0]}
+    elif split == "story":
         events = df["event"].astype(str).tolist()
         names = sorted(set(events))
         if len(names) > 1:
@@ -177,7 +243,8 @@ def build_folds_file(
             )
     elif split != "grouped":
         raise ValueError(f"split must be one of {SPLITS}")
-    fold_of_row = pack_groups(groups) if packed else make_folds(labels, groups)
+    if fold_of_row is None:
+        fold_of_row = pack_groups(groups) if packed else make_folds(labels, groups)
     n_classes = max(labels) + 1
     payload = {
         "format_version": FORMAT_VERSION,
@@ -213,6 +280,7 @@ class Folds:
     n_folds: int
     sha256: str
     split: str = "grouped"
+    test_folds: Tuple[int, ...] = tuple(range(N_FOLDS))
 
     @classmethod
     def load(
@@ -231,7 +299,9 @@ class Folds:
             raise ValueError(f"{path} does not match the dataset rows (tweet ids differ)")
         # hash the parsed assignment, not the bytes: immune to line-ending conversion
         digest = hashlib.sha256(json.dumps(raw["fold_of_row"]).encode()).hexdigest()
-        return cls(dataset, list(raw["fold_of_row"]), list(raw["group_of_row"]), int(raw["n_folds"]), digest, split)
+        n_folds = int(raw["n_folds"])
+        test_folds = tuple(raw.get("test_folds", range(n_folds)))
+        return cls(dataset, list(raw["fold_of_row"]), list(raw["group_of_row"]), n_folds, digest, split, test_folds)
 
     def rows(self, fold: int) -> List[int]:
         return [i for i, f in enumerate(self.fold_of_row) if f == fold]

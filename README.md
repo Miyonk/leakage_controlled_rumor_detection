@@ -25,9 +25,11 @@ over BiGCN hyperparameters is in `src/gwo.py` / `src/run_tune.py`.
 * **Story-held-out 5-fold CV** (`--split story`): PHEME is grouped by event;
   Twitter15/16 by word TF-IDF clusters (cosine ≥ 0.3).
   `scripts/story_threshold_sensitivity.py` varies the threshold.
-* **Event-separated splits** of Wu and Hooi (ECML-PKDD 2022):
-  `notebooks/colab_llm_zeroshot.ipynb` downloads them and scores Qwen2.5
-  models zero-shot; outputs are in `psaresults/`.
+* **Event-separated split** of Wu and Hooi (ECML-PKDD 2022), Twitter15/16
+  (`--split event`): their test events are fold 0 (the only test fold), their
+  development events fold 1, their training events folds 2–4.
+  `notebooks/colab_llm_zeroshot.ipynb` scores Qwen2.5 models zero-shot on the
+  same split; outputs are in `psaresults/`.
 
 Accuracy and macro-F1 are computed on pooled test predictions, with Wilson
 intervals and exact McNemar tests between configurations on the same threads
@@ -51,7 +53,8 @@ python -m src.run_cv stack   --dataset twitter16 --members lexical text_long gra
 python -m src.run_cv compare --dataset twitter16 --ckpt-root <dir>
 ```
 
-Add `--split story` before the command name for the story-held-out folds.
+Add `--split story` or `--split event` before the command name for the
+other protocols.
 Datasets: `twitter16`, `twitter15`, `pheme`. Runs resume from their last
 completed epoch.
 
@@ -59,6 +62,22 @@ The notebooks in `notebooks/` run the same commands on Colab:
 `colab_full_pipeline.ipynb` trains all three branches and the combination,
 `colab_story.ipynb` the story-held-out folds, `colab_stage3.ipynb` the GWO
 search.
+
+## Unseen events and stories in one run
+
+On a Windows machine with an NVIDIA GPU:
+
+```
+git clone https://github.com/Miyonk/leakage_controlled_rumor_detection.git
+cd leakage_controlled_rumor_detection
+powershell -ExecutionPolicy Bypass -File scripts/setup_windows.ps1
+.venv\Scripts\python scripts/run_unseen_experiments.py
+```
+
+It trains all three branches and both stacks on the event-separated split
+(Twitter16, Twitter15) and then on the story-held-out folds (Twitter16,
+Twitter15, PHEME), resuming where it stopped if run again, and copies the
+comparisons to `unseen_results/`.
 
 ## Data
 

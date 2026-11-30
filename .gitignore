@@ -62,3 +62,5 @@ desktop.ini
 data/splits/*_5fold.json
 data/splits/*_event_splits.json
 
+data/splits/psa/
+unseen_results/

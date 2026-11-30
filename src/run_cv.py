@@ -11,9 +11,11 @@ CLI for grouped 5-fold cross-validation of the three arms (see ``src/cv.py``).
     python -m src.run_cv stack --dataset twitter16 --members lexical text_long --tag text --ckpt-root <dir>
     python -m src.run_cv compare --dataset twitter16 --ckpt-root <dir>
 
-Every command takes ``--split story`` to use the story-held-out folds
-(``src/cv.py``) instead of the default grouped folds; those runs live under
-``<ckpt-root>/story/``.
+Every command takes ``--split story`` to use the story-held-out folds, or
+``--split event`` for Wu and Hooi's event-separated split of Twitter15/16
+(``src/cv.py``), instead of the default grouped folds; those runs live under
+``<ckpt-root>/story/`` and ``<ckpt-root>/event/``.  The event split has one
+test fold (fold 0), which ``train`` and ``stack`` use by default.
 
 Arms: ``text`` (RoBERTa on the source tweet), ``graph`` (BiGCN) and ``fusion``
 are the stage 1 / stage 2 models with their default settings, unchanged;
@@ -145,7 +147,7 @@ def cmd_train(args) -> Dict:
         from src.train_propagation import ARM_DEFAULTS, PropagationConfig, run_propagation
 
     done = []
-    for fold in args.folds:
+    for fold in (folds.test_folds if args.folds is None else args.folds):
         view = folds.view(base, fold)
         seed = args.base_seed + fold
         ckpt_dir = run_dir / f"fold{fold}"
@@ -305,7 +307,7 @@ def cmd_stack(args) -> Dict:
         graphs, _ = load_graphs(dataset, ids, variant="fullvocab" if dataset in FOLD_VOCAB_DATASETS else None)
 
     done = []
-    for fold in args.folds:
+    for fold in (folds.test_folds if args.folds is None else args.folds):
         view = folds.view(base, fold)
         fold_dir = run_dir / f"fold{fold}"
         if args.fresh and fold_dir.exists():
@@ -366,7 +368,7 @@ def load_arm_results(
 ) -> Optional[List[Dict]]:
     """All fold results for an arm, or ``None`` if any fold is unfinished."""
     results = []
-    for fold in range(folds.n_folds):
+    for fold in folds.test_folds:
         path = _run_dir(ckpt_root, dataset, task, arm, tag) / f"fold{fold}" / "result.json"
         if not path.exists():
             return None
@@ -386,7 +388,7 @@ def cmd_compare(dataset: str, ckpt_root: str, tuned_tag: Optional[str] = None, s
     df = load_dataset(dataset)
     base = _base_view(dataset, task, df)
     folds = Folds.load(dataset, df["tweet_id"].astype(str).tolist(), split=split)
-    expected = sorted(base.labels)
+    expected = sorted(i for i in base.labels if folds.fold_of_row[i] in folds.test_folds)
 
     arms, correct, missing = {}, {}, []
     for arm in CV_ARMS + tuple(OPTIONAL_ARMS):
@@ -404,7 +406,7 @@ def cmd_compare(dataset: str, ckpt_root: str, tuned_tag: Optional[str] = None, s
             "pooled": pooled,
             "fold_accuracy": fold_acc,
             "fold_accuracy_mean": statistics.fmean(fold_acc),
-            "fold_accuracy_std": statistics.stdev(fold_acc),
+            "fold_accuracy_std": statistics.stdev(fold_acc) if len(fold_acc) > 1 else 0.0,
             "fold_macro_f1": [r["test_full"]["macro_f1"] for r in results],
             "best_val_macro_f1": [r["best_val_macro_f1"] for r in results],
             "best_epoch": [r["best_epoch"] for r in results],
@@ -419,16 +421,20 @@ def cmd_compare(dataset: str, ckpt_root: str, tuned_tag: Optional[str] = None, s
         for other in others:
             if arm in arms and other in arms:
                 pairs[f"{arm}_minus_{other}"] = paired_difference(correct[arm], correct[other])
-    majority = max(set(base.labels.values()), key=list(base.labels.values()).count)
+    scored = [base.labels[i] for i in expected]
+    majority = max(set(scored), key=scored.count)
     out = {
         "dataset": dataset,
         "task": task,
         "split": split,
-        "protocol": ("story-held-out" if split == "story" else "grouped")
-        + " stratified 5-fold; pooled test predictions; one seed per fold",
+        "protocol": {
+            "grouped": "grouped stratified 5-fold; pooled test predictions; one seed per fold",
+            "story": "story-held-out 5-fold; pooled test predictions; one seed per fold",
+            "event": "event-separated split of Wu and Hooi (test fold 0 only); one seed",
+        }[split],
         "folds_sha256": folds.sha256,
         "n": len(expected),
-        "majority_class_accuracy": list(base.labels.values()).count(majority) / len(expected),
+        "majority_class_accuracy": scored.count(majority) / len(expected),
         "arms": arms,
         "pairs": pairs,
         "unfinished_arms": missing,
@@ -439,7 +445,7 @@ def cmd_compare(dataset: str, ckpt_root: str, tuned_tag: Optional[str] = None, s
 
 
 def format_comparison(out: Dict) -> str:
-    split = "" if out.get("split", "grouped") == "grouped" else f"{out['split']}-held-out folds, "
+    split = {"grouped": "", "story": "story-held-out folds, ", "event": "event-separated split, "}[out.get("split", "grouped")]
     lines = [f"--- {out['dataset']} ({split}{out['task']}, n={out['n']}, "
              f"majority class {out['majority_class_accuracy']:.3f})"]
     for arm, a in out["arms"].items():
@@ -478,7 +484,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("train", help="train one arm on the requested folds")
     p.add_argument("--dataset", choices=DATASETS, required=True)
     p.add_argument("--arm", choices=TRAIN_ARMS, required=True)
-    p.add_argument("--folds", type=int, nargs="+", default=list(range(5)))
+    p.add_argument("--folds", type=int, nargs="+", default=None, help="default: every test fold of the split")
     p.add_argument("--base-seed", type=int, default=42)
     p.add_argument("--max-epochs", type=int, default=None, help="override, e.g. 1 for a smoke run (use --tag)")
     p.add_argument("--device", default=None)
@@ -492,7 +498,7 @@ def build_parser() -> argparse.ArgumentParser:
     p = sub.add_parser("stack", help="validation-weighted average of trained arms")
     p.add_argument("--dataset", choices=DATASETS, required=True)
     p.add_argument("--members", nargs="+", default=["lexical", "graph"], choices=TRAIN_ARMS)
-    p.add_argument("--folds", type=int, nargs="+", default=list(range(5)))
+    p.add_argument("--folds", type=int, nargs="+", default=None, help="default: every test fold of the split")
     p.add_argument("--device", default=None)
     p.add_argument("--ckpt-root", default=str(DEFAULT_CKPT_ROOT))
     p.add_argument("--tag", default=None)
