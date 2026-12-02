@@ -88,6 +88,17 @@ To repeat the event split with five seeds (a few minutes per seed):
 Each seed has its own checkpoints; `seeds_results/summary.txt` gives the mean
 and standard deviation of every configuration and paired difference.
 
+## Story-matching baseline
+
+```
+python scripts/story_matching.py
+```
+
+Scores a nearest-neighbour baseline (the label of the most similar training
+thread) and the lexical branch on random, grouped, story-held-out and
+event-separated splits; CPU only, a few minutes. Output:
+`results/story_matching/summary.json`.
+
 ## Data
 
 `data/raw` and `data/processed` hold the three datasets as CSV,
