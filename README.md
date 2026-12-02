@@ -79,6 +79,15 @@ It trains all three branches and both stacks on the event-separated split
 Twitter15, PHEME), resuming where it stopped if run again, and copies the
 comparisons to `unseen_results/`.
 
+To repeat the event split with five seeds (a few minutes per seed):
+
+```
+.venv\Scripts\python scripts/run_unseen_experiments.py --only event --seeds 42 43 44 45 46 --out seeds_results
+```
+
+Each seed has its own checkpoints; `seeds_results/summary.txt` gives the mean
+and standard deviation of every configuration and paired difference.
+
 ## Data
 
 `data/raw` and `data/processed` hold the three datasets as CSV,
